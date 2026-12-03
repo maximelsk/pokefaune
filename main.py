@@ -1,13 +1,15 @@
+import datetime
 import os
+from contextlib import asynccontextmanager
 
 import psycopg
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from psycopg.rows import dict_row
+from pydantic import BaseModel, Field, field_validator
 
 load_dotenv()
-app = FastAPI(title="PokéBio")
 
 
 def get_conn():
@@ -22,6 +24,48 @@ def get_conn():
     )
 
 
+# ---------------------------------------------------------------------------
+# Table des observations ajoutées par les utilisateurs (créée au démarrage)
+# Les noms de colonnes reprennent ceux de observations_montmorency pour
+# pouvoir fusionner facilement les deux tables plus tard.
+# ---------------------------------------------------------------------------
+SQL_INIT = """
+CREATE TABLE IF NOT EXISTS observations_utilisateurs (
+    id SERIAL PRIMARY KEY,
+    nom_francais TEXT NOT NULL,
+    species TEXT,
+    groupe TEXT,
+    event_date DATE NOT NULL,
+    decimal_latitude DOUBLE PRECISION NOT NULL,
+    decimal_longitude DOUBLE PRECISION NOT NULL,
+    commentaire TEXT,
+    pseudo TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    geom GEOMETRY(Point, 4326)
+);
+-- Supabase expose les tables publiques via son API : on active la RLS pour
+-- qu'elle ne soit pas accessible depuis l'extérieur. L'appli (utilisateur
+-- postgres) n'est pas concernée.
+ALTER TABLE observations_utilisateurs ENABLE ROW LEVEL SECURITY;
+"""
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        with get_conn() as conn:
+            conn.execute(SQL_INIT)
+    except Exception as e:  # le site démarre quand même, on affiche l'erreur
+        print("ATTENTION : création de la table utilisateurs impossible :", e)
+    yield
+
+
+app = FastAPI(title="PokéBio", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------------------
+# Lecture des observations de référence (GBIF)
+# ---------------------------------------------------------------------------
 @app.get("/api/groupes")
 def groupes():
     with get_conn() as conn:
@@ -32,9 +76,21 @@ def groupes():
     return [r["groupe"] for r in rows]
 
 
+@app.get("/api/especes")
+def especes():
+    """Liste des espèces connues : sert aux suggestions du formulaire."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT DISTINCT ON (species) species, nom_francais, groupe
+               FROM observations_montmorency
+               WHERE species IS NOT NULL AND nom_francais IS NOT NULL
+               ORDER BY species"""
+        ).fetchall()
+    return rows
+
+
 @app.get("/api/observations")
 def observations(groupe: str | None = None, limit: int = 3000):
-    # "nb" = nombre d'observations de l'espèce dans la base (sert au badge de rareté)
     sql = """
         SELECT fid, nom_francais, species, groupe, event_date, toponyme,
                decimal_latitude AS lat, decimal_longitude AS lon,
@@ -71,6 +127,95 @@ def observations(groupe: str | None = None, limit: int = 3000):
     return {"type": "FeatureCollection", "features": features}
 
 
+# ---------------------------------------------------------------------------
+# Observations ajoutées par les utilisateurs
+# ---------------------------------------------------------------------------
+class NouvelleObservation(BaseModel):
+    nom_francais: str = Field(min_length=2, max_length=120)
+    species: str | None = Field(default=None, max_length=120)
+    groupe: str | None = Field(default=None, max_length=60)
+    event_date: datetime.date
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    commentaire: str | None = Field(default=None, max_length=500)
+    pseudo: str | None = Field(default=None, max_length=40)
+
+    @field_validator("nom_francais", "species", "groupe", "commentaire", "pseudo")
+    @classmethod
+    def nettoyer(cls, v):
+        if v is None:
+            return None
+        v = v.strip()
+        return v or None
+
+    @field_validator("event_date")
+    @classmethod
+    def pas_dans_le_futur(cls, v):
+        if v > datetime.date.today():
+            raise ValueError("La date ne peut pas être dans le futur.")
+        return v
+
+
+@app.post("/api/observations-utilisateurs", status_code=201)
+def ajouter_observation(o: NouvelleObservation):
+    with get_conn() as conn:
+        row = conn.execute(
+            """INSERT INTO observations_utilisateurs
+                 (nom_francais, species, groupe, event_date,
+                  decimal_latitude, decimal_longitude, commentaire, pseudo, geom)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
+                       ST_SetSRID(ST_MakePoint(%s, %s), 4326))
+               RETURNING id""",
+            (
+                o.nom_francais, o.species, o.groupe, o.event_date,
+                o.latitude, o.longitude, o.commentaire, o.pseudo,
+                o.longitude, o.latitude,
+            ),
+        ).fetchone()
+    return {"id": row["id"], "message": "Observation enregistrée"}
+
+
+@app.get("/api/observations-utilisateurs")
+def observations_utilisateurs(limit: int = 2000):
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT u.id, u.nom_francais, u.species, u.groupe, u.event_date,
+                      u.decimal_latitude AS lat, u.decimal_longitude AS lon,
+                      u.commentaire, u.pseudo,
+                      COUNT(*) OVER (PARTITION BY COALESCE(u.species, u.nom_francais))
+                      + COALESCE((SELECT COUNT(*) FROM observations_montmorency m
+                                  WHERE m.species = u.species), 0) AS nb
+               FROM observations_utilisateurs u
+               ORDER BY u.created_at DESC
+               LIMIT %s""",
+            (min(limit, 5000),),
+        ).fetchall()
+
+    features = []
+    for r in rows:
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [r["lon"], r["lat"]]},
+                "properties": {
+                    "id": r["id"],
+                    "nom": r["nom_francais"],
+                    "species": r["species"],
+                    "groupe": r["groupe"],
+                    "date": str(r["event_date"]),
+                    "commentaire": r["commentaire"],
+                    "pseudo": r["pseudo"],
+                    "nb": r["nb"],
+                    "utilisateur": True,
+                },
+            }
+        )
+    return {"type": "FeatureCollection", "features": features}
+
+
+# ---------------------------------------------------------------------------
+# Page web
+# ---------------------------------------------------------------------------
 PAGE = r"""<!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -89,11 +234,25 @@ PAGE = r"""<!DOCTYPE html>
     --carte: #fbfaf7;
   }
   html, body { height: 100%; margin: 0; font-family: system-ui, "Segoe UI", sans-serif; }
-  #bar { padding: 10px 14px; background: var(--vert); color: #fff; display: flex; gap: 12px; align-items: center; }
+  #bar { padding: 10px 14px; background: var(--vert); color: #fff; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   #bar h1 { font-size: 19px; margin: 0; }
-  #bar select { padding: 4px 8px; border-radius: 8px; border: 0; }
+  #bar select, #bar button { padding: 5px 10px; border-radius: 8px; border: 0; font-size: 14px; }
+  #bar button { background: var(--orange); color: #fff; font-weight: 600; cursor: pointer; }
+  #bar button.sec { background: #2d6a4a; }
   #compte { margin-left: auto; font-size: 14px; }
-  #map { height: calc(100% - 46px); }
+  #map { height: calc(100% - 50px); }
+
+  #aide {
+    display: none; position: absolute; z-index: 1000; top: 62px; left: 50%; transform: translateX(-50%);
+    background: var(--vert); color: #fff; padding: 8px 16px; border-radius: 999px; font-size: 14px;
+    box-shadow: 0 4px 14px rgba(0,0,0,.3);
+  }
+  #aide button { margin-left: 10px; background: #fff; color: var(--vert); border: 0; border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+  #toast {
+    display: none; position: absolute; z-index: 1100; bottom: 24px; left: 50%; transform: translateX(-50%);
+    background: #fff; color: var(--vert); padding: 10px 18px; border-radius: 12px; font-weight: 600;
+    box-shadow: 0 4px 16px rgba(0,0,0,.3);
+  }
 
   /* --- Popup façon fiche espèce --- */
   .fiche .leaflet-popup-content-wrapper {
@@ -124,6 +283,7 @@ PAGE = r"""<!DOCTYPE html>
   .f-sci { margin: 2px 0 8px; font-style: italic; color: var(--vert); font-size: 15px; }
   .f-chips { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; border-top: 1px solid #d9d6cf; }
   .f-chip { background: var(--vert-clair); color: var(--vert); border-radius: 999px; padding: 4px 10px; font-size: 12px; }
+  .f-chip.user { background: #fbe3cc; color: #8a4a0e; }
   .f-chip b { font-weight: 700; }
   .f-texte { margin: 10px 0 0; font-size: 13px; line-height: 1.45; color: #2b3a31; }
   .f-section { display: flex; gap: 10px; align-items: flex-start; }
@@ -134,14 +294,34 @@ PAGE = r"""<!DOCTYPE html>
   .f-source { text-align: center; font-size: 11px; font-style: italic; color: #4f5d54; padding: 0 12px 12px; }
   .f-source a { color: var(--vert); }
   .f-attente { color: #7a857e; font-style: italic; }
+
+  /* --- Formulaire d'ajout --- */
+  .formobs { padding: 14px; }
+  .formobs h2 { margin: 0 0 10px; font-size: 18px; color: var(--vert); }
+  .formobs label { display: block; font-size: 12px; font-weight: 700; color: var(--vert); margin: 8px 0 3px; }
+  .formobs input, .formobs select, .formobs textarea {
+    width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid #cfd8cf;
+    border-radius: 9px; font: inherit; font-size: 13px; background: #fff;
+  }
+  .formobs textarea { resize: vertical; min-height: 54px; }
+  .formobs .coord { font-size: 11px; color: #5a6a60; margin-top: 8px; }
+  .formobs .actions { display: flex; gap: 8px; margin-top: 12px; }
+  .formobs button { flex: 1; padding: 9px; border: 0; border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 14px; }
+  .formobs .ok { background: var(--vert); color: #fff; }
+  .formobs .non { background: var(--vert-clair); color: var(--vert); }
+  .formobs .err { color: #b3402e; font-size: 12px; margin-top: 8px; min-height: 14px; }
 </style>
 </head>
 <body>
 <div id="bar">
   <h1>🍃 PokéBio</h1>
   <select id="filtre"><option value="">Tous les groupes</option></select>
+  <button id="btnAjout">➕ Ajouter une observation</button>
+  <button id="btnPos" class="sec">📍 Ma position</button>
   <span id="compte"></span>
 </div>
+<div id="aide">Clique sur la carte pour placer ton observation <button id="annuler">Annuler</button></div>
+<div id="toast"></div>
 <div id="map"></div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -153,12 +333,29 @@ L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: "&copy; OpenStreetMap"
 }).addTo(map);
 
-let couche = null;
+let couche = null;          // observations de référence (GBIF)
+let coucheUser = null;      // observations ajoutées par les utilisateurs
+let nbRef = 0, nbUser = 0;
+let GROUPES = [];
+let ESPECES = [];           // {species, nom_francais, groupe}
 
 function esc(s) {
   const d = document.createElement("div");
   d.textContent = s == null ? "" : String(s);
   return d.innerHTML;
+}
+
+function majCompte() {
+  let t = nbRef + " observations";
+  if (nbUser) t += " + " + nbUser + " ajoutée" + (nbUser > 1 ? "s" : "");
+  document.getElementById("compte").textContent = t;
+}
+
+function toast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  setTimeout(() => { t.style.display = "none"; }, 3500);
 }
 
 /* ---------- Wikipédia (photo + description) ---------- */
@@ -185,7 +382,6 @@ async function resume(titre) {
 async function wiki(p) {
   const cle = p.species || p.nom;
   if (cacheWiki.has(cle)) return cacheWiki.get(cle);
-  // 1) nom scientifique, 2) nom français en secours
   let res = p.species ? await resume(p.species) : null;
   if (!res && p.nom) res = await resume(p.nom);
   cacheWiki.set(cle, res);
@@ -200,14 +396,13 @@ function court(t, n) {
   return i > 120 ? coupe.slice(0, i + 1) : coupe.replace(/\s+\S*$/, "") + "…";
 }
 
-/* ---------- Rareté (d'après le nombre d'observations dans la base) ---------- */
 function rarete(nb) {
   if (nb >= 50) return { cls: "commun", txt: "Commun" };
   if (nb >= 10) return { cls: "peu", txt: "Peu commun" };
   return { cls: "rare", txt: "Rare" };
 }
 
-/* ---------- Construction de la fiche ---------- */
+/* ---------- Fiche espèce ---------- */
 function fiche(p, w, chargement) {
   const r = rarete(p.nb || 0);
   const photo = w && w.img
@@ -222,11 +417,14 @@ function fiche(p, w, chargement) {
   const obs = [];
   if (p.date) obs.push("Observée le " + esc(p.date));
   if (p.lieu) obs.push(esc(p.lieu));
-  const obsTxt = obs.join(" — ") + (p.nb ? "<br>" + p.nb + " observation" + (p.nb > 1 ? "s" : "") + " dans la base" : "");
+  let obsTxt = obs.join(" — ");
+  if (p.utilisateur) obsTxt += "<br>Ajoutée par " + esc(p.pseudo || "un visiteur");
+  if (p.commentaire) obsTxt += "<br><i>« " + esc(p.commentaire) + " »</i>";
+  if (p.nb) obsTxt += "<br>" + p.nb + " observation" + (p.nb > 1 ? "s" : "") + " dans la base";
 
   const source = w && w.url
-    ? 'Source : <a href="' + esc(w.url) + '" target="_blank" rel="noopener">Wikipédia</a> / GBIF'
-    : "Source : GBIF";
+    ? 'Source : <a href="' + esc(w.url) + '" target="_blank" rel="noopener">Wikipédia</a>' + (p.utilisateur ? " / contribution" : " / GBIF")
+    : (p.utilisateur ? "Source : contribution d'un utilisateur" : "Source : GBIF");
 
   return (
     '<div class="f-scroll">' +
@@ -235,10 +433,11 @@ function fiche(p, w, chargement) {
       '<div class="f-corps">' +
         '<div class="f-carte">' +
           '<h2 class="f-nom">' + esc(p.nom) + '</h2>' +
-          '<div class="f-sci">' + esc(p.species) + '</div>' +
+          '<div class="f-sci">' + esc(p.species || "") + '</div>' +
           '<div class="f-chips">' +
             '<span class="f-chip"><b>Groupe :</b> ' + esc(p.groupe || "—") + '</span>' +
             (p.date ? '<span class="f-chip"><b>Vue le :</b> ' + esc(p.date) + '</span>' : '') +
+            (p.utilisateur ? '<span class="f-chip user">Ajout utilisateur</span>' : '') +
           '</div>' +
           '<p class="f-texte">' + desc + '</p>' +
         '</div>' +
@@ -252,7 +451,15 @@ function fiche(p, w, chargement) {
   );
 }
 
-/* ---------- Carte et données ---------- */
+function lierFiche(layer, p) {
+  layer.bindPopup(fiche(p, null, true), { className: "fiche", maxWidth: 310, minWidth: 310 });
+  layer.on("popupopen", async () => {
+    const w = await wiki(p);
+    layer.setPopupContent(fiche(p, w, false));
+  });
+}
+
+/* ---------- Chargement des couches ---------- */
 async function charger(groupe) {
   const url = "/api/observations" + (groupe ? "?groupe=" + encodeURIComponent(groupe) : "");
   const data = await (await fetch(url)).json();
@@ -260,30 +467,166 @@ async function charger(groupe) {
   couche = L.markerClusterGroup();
   L.geoJSON(data, {
     onEachFeature: (f, layer) => {
-      const p = f.properties;
-      layer.bindPopup(fiche(p, null, true), { className: "fiche", maxWidth: 310, minWidth: 310 });
-      layer.on("popupopen", async () => {
-        const w = await wiki(p);
-        layer.setPopupContent(fiche(p, w, false));
-      });
+      lierFiche(layer, f.properties);
       couche.addLayer(layer);
     }
   });
   map.addLayer(couche);
-  document.getElementById("compte").textContent = data.features.length + " observations";
+  nbRef = data.features.length;
+  majCompte();
   if (data.features.length) map.fitBounds(couche.getBounds().pad(0.1));
 }
 
+async function chargerUtilisateurs() {
+  const data = await (await fetch("/api/observations-utilisateurs")).json();
+  if (coucheUser) map.removeLayer(coucheUser);
+  coucheUser = L.geoJSON(data, {
+    pointToLayer: (f, latlng) => L.circleMarker(latlng, {
+      radius: 9, color: "#fff", weight: 2, fillColor: "#d9731a", fillOpacity: 0.95
+    }),
+    onEachFeature: (f, layer) => lierFiche(layer, f.properties)
+  }).addTo(map);
+  nbUser = data.features.length;
+  majCompte();
+}
+
+/* ---------- Ajout d'une observation ---------- */
+let modeAjout = false;
+let marqueurTemp = null;
+
+function debutAjout() {
+  modeAjout = true;
+  map.getContainer().style.cursor = "crosshair";
+  document.getElementById("aide").style.display = "block";
+}
+function finAjout() {
+  modeAjout = false;
+  map.getContainer().style.cursor = "";
+  document.getElementById("aide").style.display = "none";
+}
+
+document.getElementById("btnAjout").addEventListener("click", debutAjout);
+document.getElementById("annuler").addEventListener("click", finAjout);
+document.getElementById("btnPos").addEventListener("click", () => {
+  if (!navigator.geolocation) { toast("Géolocalisation non disponible sur cet appareil."); return; }
+  navigator.geolocation.getCurrentPosition(
+    pos => {
+      const ll = L.latLng(pos.coords.latitude, pos.coords.longitude);
+      map.setView(ll, 16);
+      ouvrirFormulaire(ll);
+    },
+    () => toast("Position introuvable : autorise la localisation ou clique sur la carte.")
+  );
+});
+
+map.on("click", e => {
+  if (!modeAjout) return;
+  finAjout();
+  ouvrirFormulaire(e.latlng);
+});
+
+function ouvrirFormulaire(latlng) {
+  if (marqueurTemp) map.removeLayer(marqueurTemp);
+  marqueurTemp = L.circleMarker(latlng, { radius: 9, color: "#fff", weight: 2, fillColor: "#12402b", fillOpacity: 1 }).addTo(map);
+
+  const aujourdhui = new Date().toISOString().slice(0, 10);
+  const optionsGroupes = '<option value="">— Je ne sais pas —</option>' +
+    GROUPES.map(g => '<option value="' + esc(g) + '">' + esc(g) + '</option>').join("");
+
+  const html =
+    '<div class="formobs">' +
+      '<h2>➕ Nouvelle observation</h2>' +
+      '<label>Espèce observée *</label>' +
+      '<input id="f-nom" list="liste-especes" maxlength="120" placeholder="ex : Mésange charbonnière" autocomplete="off">' +
+      '<datalist id="liste-especes">' +
+        ESPECES.map(s => '<option value="' + esc(s.nom_francais) + '"></option>').join("") +
+      '</datalist>' +
+      '<label>Nom scientifique (facultatif)</label>' +
+      '<input id="f-sci" maxlength="120" placeholder="ex : Parus major">' +
+      '<label>Groupe</label>' +
+      '<select id="f-groupe">' + optionsGroupes + '</select>' +
+      '<label>Date *</label>' +
+      '<input id="f-date" type="date" max="' + aujourdhui + '" value="' + aujourdhui + '">' +
+      '<label>Commentaire (facultatif)</label>' +
+      '<textarea id="f-com" maxlength="500" placeholder="Comportement, nombre d\'individus…"></textarea>' +
+      '<label>Pseudo (facultatif)</label>' +
+      '<input id="f-pseudo" maxlength="40">' +
+      '<div class="coord">📍 ' + latlng.lat.toFixed(5) + ', ' + latlng.lng.toFixed(5) + '</div>' +
+      '<div class="err" id="f-err"></div>' +
+      '<div class="actions"><button class="non" id="f-non">Annuler</button><button class="ok" id="f-ok">Enregistrer</button></div>' +
+    '</div>';
+
+  const popup = L.popup({ className: "fiche", maxWidth: 310, minWidth: 310, closeOnClick: false, autoClose: true })
+    .setLatLng(latlng).setContent(html).openOn(map);
+
+  popup.on("remove", () => {
+    if (marqueurTemp) { map.removeLayer(marqueurTemp); marqueurTemp = null; }
+  });
+
+  const el = popup.getElement();
+  const nom = el.querySelector("#f-nom");
+  const sci = el.querySelector("#f-sci");
+  const grp = el.querySelector("#f-groupe");
+
+  // Si l'espèce est déjà connue, on pré-remplit nom scientifique et groupe
+  nom.addEventListener("change", () => {
+    const trouve = ESPECES.find(s => s.nom_francais.toLowerCase() === nom.value.trim().toLowerCase());
+    if (trouve) {
+      sci.value = trouve.species;
+      if (trouve.groupe) grp.value = trouve.groupe;
+    }
+  });
+
+  el.querySelector("#f-non").addEventListener("click", () => map.closePopup(popup));
+  el.querySelector("#f-ok").addEventListener("click", async () => {
+    const err = el.querySelector("#f-err");
+    err.textContent = "";
+    const corps = {
+      nom_francais: nom.value.trim(),
+      species: sci.value.trim() || null,
+      groupe: grp.value || null,
+      event_date: el.querySelector("#f-date").value,
+      latitude: latlng.lat,
+      longitude: latlng.lng,
+      commentaire: el.querySelector("#f-com").value.trim() || null,
+      pseudo: el.querySelector("#f-pseudo").value.trim() || null
+    };
+    if (corps.nom_francais.length < 2) { err.textContent = "Indique l'espèce observée."; return; }
+    if (!corps.event_date) { err.textContent = "Indique la date."; return; }
+
+    try {
+      const r = await fetch("/api/observations-utilisateurs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(corps)
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        err.textContent = (d.detail && d.detail[0] && d.detail[0].msg) ? d.detail[0].msg : "Erreur lors de l'enregistrement.";
+        return;
+      }
+      map.closePopup(popup);
+      toast("✔ Observation ajoutée, merci !");
+      await chargerUtilisateurs();
+    } catch (e) {
+      err.textContent = "Impossible de contacter le serveur.";
+    }
+  });
+}
+
+/* ---------- Démarrage ---------- */
 async function init() {
-  const groupes = await (await fetch("/api/groupes")).json();
+  GROUPES = await (await fetch("/api/groupes")).json();
   const sel = document.getElementById("filtre");
-  groupes.forEach(g => {
+  GROUPES.forEach(g => {
     const o = document.createElement("option");
     o.value = g; o.textContent = g;
     sel.appendChild(o);
   });
   sel.addEventListener("change", () => charger(sel.value));
-  charger("");
+  fetch("/api/especes").then(r => r.json()).then(d => { ESPECES = d; }).catch(() => {});
+  await charger("");
+  await chargerUtilisateurs();
 }
 init();
 </script>
